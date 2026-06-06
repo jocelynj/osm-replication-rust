@@ -302,20 +302,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use tempfile;
 
-    use crate::osm::Member;
+    use crate::osm::{Member, OsmUpdate};
 
     #[derive(Debug, Default)]
     struct MockReader {
         num_read_nodes: usize,
         num_read_ways: usize,
         num_read_relations: usize,
+        nodes: HashMap<u64, (Node, Action)>,
     }
     impl OsmReader for MockReader {
-        fn read_node(&mut self, _id: u64) -> Option<Node> {
+        fn read_node(&mut self, id: u64) -> Option<Node> {
             self.num_read_nodes += 1;
-            None
+            self.nodes.get(&id).map(|n| n.0.clone())
         }
         fn read_way(&mut self, _id: u64) -> Option<Way> {
             self.num_read_ways += 1;
@@ -350,19 +352,46 @@ mod tests {
             }
         }
     }
+    impl OsmWriter for MockReader {
+        fn write_node(&mut self, node: &mut Node) -> Result<(), io::Error> {
+            self.nodes.insert(node.id, (node.clone(), Action::Create()));
+            Ok(())
+        }
+        fn write_way(&mut self, _way: &mut Way) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn write_relation(&mut self, _relation: &mut Relation) -> Result<(), io::Error> {
+            Ok(())
+        }
+    }
+    impl OsmUpdate for MockReader {
+        fn update_node(&mut self, node: &mut Node, action: &Action) -> Result<(), io::Error> {
+            self.nodes.insert(node.id, (node.clone(), action.clone()));
+            Ok(())
+        }
+        fn update_way(&mut self, _way: &mut Way, _action: &Action) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn update_relation(
+            &mut self,
+            _relation: &mut Relation,
+            _action: &Action,
+        ) -> Result<(), io::Error> {
+            Ok(())
+        }
+    }
 
-    fn new_mockreader(
+    fn new_mockreader_with_poly(
         filename: &str,
         reader: MockReader,
-        poly_file: &str,
+        poly: &MultiPolygon<i64>,
     ) -> OsmXmlFilter<MockReader> {
-        let poly = osmgeom::read_multipolygon(poly_file).unwrap().1;
         let poly_buffered = buffer_polygon(&poly.clone());
         OsmXmlFilter {
             xmlwriter: OsmXml::new(filename).unwrap(),
-            reader: reader,
+            reader,
             poly: PolyInfo {
-                poly,
+                poly: poly.clone(),
                 nodes_seen_in_poly: HashSet::new(),
                 ways_seen_in_poly: HashSet::new(),
                 relations_seen_in_poly: HashSet::new(),
@@ -374,6 +403,14 @@ mod tests {
                 relations_seen_in_poly: HashSet::new(),
             },
         }
+    }
+    fn new_mockreader(
+        filename: &str,
+        reader: MockReader,
+        poly_file: &str,
+    ) -> OsmXmlFilter<MockReader> {
+        let poly = osmgeom::read_multipolygon(poly_file).unwrap().1;
+        new_mockreader_with_poly(filename, reader, &poly)
     }
 
     #[test]
@@ -390,5 +427,131 @@ mod tests {
         assert_eq!(50, osmxmlfilter.reader.num_read_nodes);
         assert_eq!(7, osmxmlfilter.reader.num_read_ways);
         assert_eq!(2, osmxmlfilter.reader.num_read_relations);
+    }
+
+    fn create_test_polygon() -> MultiPolygon<i64> {
+        use geo::polygon;
+        // Square from (9, 49) to (11, 51) in degrees
+        let poly = polygon![
+            (x: i64::from(osm::coord_to_decimicro(9.0)),  y: i64::from(osm::coord_to_decimicro(49.0))),
+            (x: i64::from(osm::coord_to_decimicro(9.0)),  y: i64::from(osm::coord_to_decimicro(51.0))),
+            (x: i64::from(osm::coord_to_decimicro(11.0)), y: i64::from(osm::coord_to_decimicro(51.0))),
+            (x: i64::from(osm::coord_to_decimicro(11.0)), y: i64::from(osm::coord_to_decimicro(49.0))),
+            (x: i64::from(osm::coord_to_decimicro(9.0)),  y: i64::from(osm::coord_to_decimicro(49.0))),
+        ];
+        MultiPolygon::new(vec![poly])
+    }
+
+    fn check_node_change(old_node: &mut Node, new_node: &mut Node) -> HashMap<u64, (Node, Action)> {
+        let mut reader = MockReader::default();
+        reader.write_node(old_node).unwrap();
+
+        let poly = create_test_polygon();
+        let dest = tempfile::NamedTempFile::with_suffix(".osm").unwrap();
+        let dest_path = dest.path().to_str().unwrap();
+        let mut osmxmlfilter = new_mockreader_with_poly(dest_path, reader, &poly);
+
+        let action = if old_node.id == new_node.id {
+            Action::Modify()
+        } else {
+            Action::Create()
+        };
+
+        osmxmlfilter.xmlwriter.write_start(true).unwrap();
+        osmxmlfilter.update_node(new_node, &action).unwrap();
+        osmxmlfilter.xmlwriter.write_end(true).unwrap();
+
+        let mut reader = MockReader::default();
+        reader.update(dest_path).unwrap();
+
+        reader.nodes
+    }
+
+    #[test]
+    fn test_node_new() {
+        let mut old_node = Node {
+            id: 1,
+            decimicro_lat: osm::coord_to_decimicro(50.0),
+            decimicro_lon: osm::coord_to_decimicro(10.0),
+            ..Default::default()
+        };
+        let mut new_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(50.0),
+            decimicro_lon: osm::coord_to_decimicro(10.0),
+            ..Default::default()
+        };
+        let nodes = check_node_change(&mut old_node, &mut new_node);
+
+        assert_eq!(nodes.len(), 1);
+        let node = nodes.values().next().unwrap();
+        assert_eq!(node.1, Action::Create());
+        assert_eq!(node.0, new_node);
+    }
+
+    #[test]
+    fn test_node_stays_inside() {
+        let mut old_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(50.0),
+            decimicro_lon: osm::coord_to_decimicro(10.0),
+            ..Default::default()
+        };
+        let mut new_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(50.5),
+            decimicro_lon: osm::coord_to_decimicro(10.5),
+            ..Default::default()
+        };
+        let nodes = check_node_change(&mut old_node, &mut new_node);
+
+        assert_eq!(nodes.len(), 1);
+        let node = nodes.values().next().unwrap();
+        assert_eq!(node.1, Action::Modify());
+        assert_eq!(node.0, new_node);
+    }
+
+    #[test]
+    fn test_node_move_outside() {
+        let mut old_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(50.0),
+            decimicro_lon: osm::coord_to_decimicro(10.0),
+            ..Default::default()
+        };
+        let mut new_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(50.0),
+            decimicro_lon: osm::coord_to_decimicro(12.0),
+            ..Default::default()
+        };
+        let nodes = check_node_change(&mut old_node, &mut new_node);
+
+        assert_eq!(nodes.len(), 1);
+        let node = nodes.values().next().unwrap();
+        assert_eq!(node.1, Action::Delete());
+        assert_eq!(node.0, new_node);
+    }
+
+    #[test]
+    fn test_node_move_inside() {
+        let mut old_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(55.0),
+            decimicro_lon: osm::coord_to_decimicro(10.0),
+            ..Default::default()
+        };
+        let mut new_node = Node {
+            id: 100,
+            decimicro_lat: osm::coord_to_decimicro(50.0),
+            decimicro_lon: osm::coord_to_decimicro(10.0),
+            ..Default::default()
+        };
+        let nodes = check_node_change(&mut old_node, &mut new_node);
+
+        assert_eq!(nodes.len(), 1);
+        let node = nodes.values().next().unwrap();
+        assert_eq!(node.1, Action::Modify());
+        assert_eq!(node.0, new_node);
     }
 }

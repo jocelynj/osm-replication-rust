@@ -12,7 +12,7 @@ use crate::osmpbf;
 use crate::osmxml;
 
 /// Node
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Node {
     /// Node id
     pub id: u64,
@@ -185,7 +185,7 @@ impl BoundingBox {
 }
 
 /// Action to apply to an Element
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Create(),
     Modify(),
